@@ -1,13 +1,15 @@
 """Ghost Vision & Screen Awareness Tools for Linux (kratos).
-Enables Ghost to autonomously capture and inspect the user's screen via gnome-screenshot
-and analyze local image files using Gemini Multimodal Vision.
+Enables Ghost to autonomously capture and inspect the user's screen via gnome-screenshot,
+locate UI targets with pixel coordinates, and analyze local image files using Vision.
 """
 import base64
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional, Tuple
 
 # Ensure backend root is in sys.path
 backend_root = Path(__file__).resolve().parent.parent
@@ -16,6 +18,104 @@ if str(backend_root) not in sys.path:
 
 import config
 from openai import OpenAI
+
+
+def get_screen_resolution() -> Tuple[int, int]:
+    """Return primary screen (width, height) in pixels on kratos, defaulting to 1920x1200."""
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    try:
+        proc = subprocess.run(
+            ["xrandr", "--current"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            env=env,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if "*" in line:
+                    m = re.search(r"\b(\d{3,5})x(\d{3,5})\b", line)
+                    if m:
+                        return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return 1920, 1200
+
+
+def _capture_screen_bytes() -> Tuple[Optional[bytes], Optional[str]]:
+    """Capture a live screenshot via gnome-screenshot and immediately purge the temp file."""
+    temp_path = Path("/tmp/ghost_screen.png")
+    try:
+        proc = subprocess.run(
+            ["gnome-screenshot", "-f", str(temp_path)],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if proc.returncode != 0 or not temp_path.exists():
+            err = proc.stderr.strip() or "Screenshot file not generated"
+            return None, f"Screen capture failed (code {proc.returncode}): {err}"
+        img_bytes = temp_path.read_bytes()
+        if not img_bytes:
+            return None, "Captured screen image was empty."
+        return img_bytes, None
+    except subprocess.TimeoutExpired:
+        return None, "Screen capture timed out after 8 seconds."
+    except FileNotFoundError:
+        return None, "gnome-screenshot command not found on kratos."
+    except Exception as exc:
+        return None, f"Failed to capture screen: {exc}"
+    finally:
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except Exception:
+                pass
+
+
+def _run_vision_prompt(instruction: str, img_bytes: bytes, mime: str = "image/png") -> Tuple[Optional[str], Optional[str]]:
+    """Send an image + instruction through configured Vision providers with Gemini fallback."""
+    b64_image = base64.b64encode(img_bytes).decode("utf-8")
+    vision_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": instruction},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_image}"}},
+            ],
+        }
+    ]
+
+    providers_to_try = []
+    if config.LLM_API_KEY:
+        providers_to_try.append({
+            "client": OpenAI(base_url=config.LLM_BASE_URL, api_key=config.LLM_API_KEY, timeout=25.0),
+            "model": config.LLM_MODEL,
+        })
+    if config.GEMINI_API_KEY and (config.LLM_BASE_URL != config.GEMINI_BASE_URL or config.LLM_MODEL != config.GEMINI_MODEL):
+        providers_to_try.append({
+            "client": OpenAI(base_url=config.GEMINI_BASE_URL, api_key=config.GEMINI_API_KEY, timeout=25.0),
+            "model": config.GEMINI_MODEL or "gemini-3.5-flash-lite",
+        })
+
+    if not providers_to_try:
+        return None, "Missing API key (LLM_API_KEY or GEMINI_API_KEY) in configuration."
+
+    last_exc = None
+    for p in providers_to_try:
+        try:
+            resp = p["client"].chat.completions.create(
+                model=p["model"],
+                messages=vision_messages,
+                temperature=0,
+            )
+            return (resp.choices[0].message.content or "").strip(), None
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    return None, f"Vision analysis failed: {last_exc}"
 
 
 def capture_and_inspect_screen(focus_instruction: str = "") -> dict:
@@ -31,59 +131,10 @@ def capture_and_inspect_screen(focus_instruction: str = "") -> dict:
     Returns:
         Structured visual observations detailing active windows, visible code/errors, and UI layout.
     """
-    if not config.GEMINI_API_KEY:
-        return {
-            "status": "error",
-            "message": "Missing GEMINI_API_KEY in configuration.",
-        }
+    img_bytes, cap_err = _capture_screen_bytes()
+    if cap_err or not img_bytes:
+        return {"status": "error", "message": cap_err or "Screen capture failed."}
 
-    temp_path = Path("/tmp/ghost_screen.png")
-    img_bytes = b""
-
-    try:
-        # Capture screenshot via native gnome-screenshot on GNOME Wayland/X11
-        proc = subprocess.run(
-            ["gnome-screenshot", "-f", str(temp_path)],
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-        if proc.returncode != 0 or not temp_path.exists():
-            return {
-                "status": "error",
-                "message": f"Screen capture failed (code {proc.returncode}): {proc.stderr.strip() or 'Screenshot file not generated'}",
-            }
-        img_bytes = temp_path.read_bytes()
-    except subprocess.TimeoutExpired:
-        return {
-            "status": "error",
-            "message": "Screen capture timed out after 8 seconds.",
-        }
-    except FileNotFoundError:
-        return {
-            "status": "error",
-            "message": "gnome-screenshot command not found on kratos.",
-        }
-    except Exception as exc:
-        return {
-            "status": "error",
-            "message": f"Failed to capture screen: {exc}",
-        }
-    finally:
-        # Immediate ephemeral purge for privacy
-        if temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-
-    if not img_bytes:
-        return {
-            "status": "error",
-            "message": "Captured screen image was empty.",
-        }
-
-    # Universal Vision analysis using Base64 Data URL (OpenAI standard)
     vision_instruction = (
         "You are Ghost's Vision System on the user's Linux machine 'kratos'.\n"
         "Analyze this live screen capture accurately. Provide a technical, structured summary with clean bullet points and ZERO EMOJIS:\n"
@@ -93,51 +144,95 @@ def capture_and_inspect_screen(focus_instruction: str = "") -> dict:
         "Be precise and direct."
     )
 
-    b64_image = base64.b64encode(img_bytes).decode("utf-8")
-    vision_messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": vision_instruction},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_image}"}},
-            ],
-        }
-    ]
-
-    # Try primary provider, fallback to Gemini
-    providers_to_try = []
-    if config.LLM_API_KEY:
-        providers_to_try.append({
-            "client": OpenAI(base_url=config.LLM_BASE_URL, api_key=config.LLM_API_KEY, timeout=25.0),
-            "model": config.LLM_MODEL,
-        })
-    if config.GEMINI_API_KEY and (config.LLM_BASE_URL != config.GEMINI_BASE_URL or config.LLM_MODEL != config.GEMINI_MODEL):
-        providers_to_try.append({
-            "client": OpenAI(base_url=config.GEMINI_BASE_URL, api_key=config.GEMINI_API_KEY, timeout=25.0),
-            "model": config.GEMINI_MODEL or "gemini-3.5-flash-lite",
-        })
-
-    last_exc = None
-    for p in providers_to_try:
-        try:
-            resp = p["client"].chat.completions.create(
-                model=p["model"],
-                messages=vision_messages,
-                temperature=0,
-            )
-            analysis = (resp.choices[0].message.content or "").strip()
-            return {
-                "status": "ok",
-                "focus": focus_instruction or "general screen inspection",
-                "visual_observations": analysis,
-            }
-        except Exception as exc:
-            last_exc = exc
-            continue
+    analysis, vis_err = _run_vision_prompt(vision_instruction, img_bytes)
+    if vis_err:
+        return {"status": "error", "message": vis_err}
 
     return {
-        "status": "error",
-        "message": f"Vision analysis failed: {last_exc}",
+        "status": "ok",
+        "focus": focus_instruction or "general screen inspection",
+        "visual_observations": analysis or "",
+    }
+
+
+def locate_on_screen(target_description: str) -> dict:
+    """Locate a UI element on the live screen of kratos and return its exact pixel coordinates.
+
+    ALWAYS call this before clicking an on-screen button, link, icon, or input box unless you
+    already have exact coordinates from the current screen state.
+
+    Args:
+        target_description: Clear description of the UI element to find (e.g. 'Firefox address bar',
+                            'the Send button', 'the Close X icon on the dialog').
+
+    Returns:
+        Dict with pixel coordinates (x, y), screen dimensions, and confidence, or found=False.
+    """
+    if not target_description or not target_description.strip():
+        return {"status": "error", "message": "target_description cannot be empty."}
+
+    img_bytes, cap_err = _capture_screen_bytes()
+    if cap_err or not img_bytes:
+        return {"status": "error", "message": cap_err or "Screen capture failed."}
+
+    width, height = get_screen_resolution()
+    prompt = (
+        "You are a precision UI coordinate grounding system.\n"
+        f"Locate the center of this target UI element on the screenshot: {target_description.strip()}\n"
+        "Use a normalized 0 to 1000 coordinate system where (0, 0) is top-left and (1000, 1000) is bottom-right.\n"
+        "Return ONLY valid JSON with no markdown fences:\n"
+        '{"found": true, "x_norm": 500, "y_norm": 300, "confidence": "high", "element": "short label"}\n'
+        'If the element is not visible, return: {"found": false, "reason": "brief explanation"}'
+    )
+
+    raw_resp, vis_err = _run_vision_prompt(prompt, img_bytes)
+    if vis_err or not raw_resp:
+        return {"status": "error", "message": vis_err or "Empty response from Vision."}
+
+    cleaned = raw_resp.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not m:
+            return {"status": "error", "message": f"Could not parse coordinates from Vision output: {cleaned[:160]}"}
+        try:
+            parsed = json.loads(m.group(0))
+        except Exception as exc:
+            return {"status": "error", "message": f"Invalid coordinate JSON: {exc}"}
+
+    if not parsed.get("found"):
+        return {
+            "status": "ok",
+            "found": False,
+            "target": target_description.strip(),
+            "reason": parsed.get("reason", "Target element not visible on screen."),
+        }
+
+    try:
+        x_norm = max(0, min(1000, int(round(float(parsed["x_norm"])))))
+        y_norm = max(0, min(1000, int(round(float(parsed["y_norm"])))))
+    except (KeyError, TypeError, ValueError) as exc:
+        return {"status": "error", "message": f"Missing or invalid x_norm/y_norm in Vision output: {exc}"}
+
+    x_px = max(0, min(width - 1, round(x_norm * width / 1000)))
+    y_px = max(0, min(height - 1, round(y_norm * height / 1000)))
+
+    return {
+        "status": "ok",
+        "found": True,
+        "x": x_px,
+        "y": y_px,
+        "x_norm": x_norm,
+        "y_norm": y_norm,
+        "screen_width": width,
+        "screen_height": height,
+        "confidence": parsed.get("confidence", "medium"),
+        "element": parsed.get("element", target_description.strip()),
     }
 
 
