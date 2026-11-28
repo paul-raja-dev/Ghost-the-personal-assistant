@@ -1,0 +1,122 @@
+"""Unit tests for Ghost Mouse & Keyboard Control, Vision Coordinate Grounding, and GUI Safety."""
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+backend_dir = Path(__file__).resolve().parent.parent / "backend"
+if str(backend_dir) not in sys.path:
+    sys.path.insert(0, str(backend_dir))
+
+from core import safety
+from tools import input_tools, vision_tools, schemas
+
+
+class TestInputSafety(unittest.TestCase):
+    def test_blocked_hotkeys(self):
+        self.assertEqual(safety.classify_hotkey(["ctrl", "alt", "del"])["tier"], "blocked")
+        self.assertEqual(safety.classify_hotkey(["Control_L", "Alt_L", "Delete"])["tier"], "blocked")
+        self.assertEqual(safety.classify_hotkey(["super", "l"])["tier"], "blocked")
+        self.assertEqual(safety.classify_hotkey(["ctrl", "alt", "f3"])["tier"], "blocked")
+
+    def test_safe_hotkeys(self):
+        self.assertEqual(safety.classify_hotkey(["ctrl", "c"])["tier"], "safe")
+        self.assertEqual(safety.classify_hotkey(["alt", "Tab"])["tier"], "safe")
+        self.assertEqual(safety.classify_hotkey(["Return"])["tier"], "safe")
+
+    def test_input_text_safety(self):
+        self.assertEqual(safety.classify_input_text("sudo rm -rf /")["tier"], "blocked")
+        self.assertEqual(safety.classify_input_text("hello world from ghost")["tier"], "safe")
+
+
+class TestVisionLocate(unittest.TestCase):
+    @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
+    @patch("tools.vision_tools._capture_screen_bytes", return_value=(b"fakepng", None))
+    @patch(
+        "tools.vision_tools._run_vision_prompt",
+        return_value=('```json\n{"found": true, "x_norm": 500, "y_norm": 250, "confidence": "high", "element": "Search Bar"}\n```', None),
+    )
+    def test_locate_on_screen_maps_normalized_coords(self, _vis, _cap, _res):
+        res = vision_tools.locate_on_screen("Search Bar")
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["found"])
+        self.assertEqual(res["x"], 960)
+        self.assertEqual(res["y"], 300)
+        self.assertEqual(res["screen_width"], 1920)
+        self.assertEqual(res["screen_height"], 1200)
+
+    @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
+    @patch("tools.vision_tools._capture_screen_bytes", return_value=(b"fakepng", None))
+    @patch(
+        "tools.vision_tools._run_vision_prompt",
+        return_value=('{"found": false, "reason": "Dialog is closed"}', None),
+    )
+    def test_locate_on_screen_not_found(self, _vis, _cap, _res):
+        res = vision_tools.locate_on_screen("Close Button")
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse(res["found"])
+
+
+class TestInputTools(unittest.TestCase):
+    @patch("tools.input_tools._query_cursor_xy", return_value=(0, 0))
+    def test_corner_failsafe_aborts(self, _pos):
+        res = input_tools.mouse_move(500, 500)
+        self.assertEqual(res["status"], "aborted")
+        self.assertIn("fail-safe", res["message"].lower())
+
+    @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
+    @patch("tools.input_tools._detect_backend", return_value="ydotool")
+    @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
+    @patch("tools.input_tools._run_cmd", return_value=(True, ""))
+    def test_mouse_move_clamps_bounds_ydotool(self, mock_cmd, _res, _be, _pos):
+        res = input_tools.mouse_move(2500, -50)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["backend"], "ydotool")
+        self.assertEqual(res["x"], 1919)
+        self.assertEqual(res["y"], 0)
+        mock_cmd.assert_called_once_with(["ydotool", "mousemove", "--absolute", "-x", "1919", "-y", "0"])
+
+    @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
+    @patch("tools.input_tools._detect_backend", return_value="xdotool")
+    @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
+    @patch("tools.input_tools._run_cmd", return_value=(True, ""))
+    def test_mouse_click_xdotool(self, mock_cmd, _res, _be, _pos):
+        res = input_tools.mouse_click(100, 200, button="left", clicks=2)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["clicks"], 2)
+        self.assertEqual(mock_cmd.call_count, 2)
+
+    @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
+    @patch("tools.input_tools._detect_backend", return_value="ydotool")
+    @patch("tools.input_tools._run_cmd", return_value=(True, ""))
+    def test_keyboard_type_blocks_dangerous_text(self, mock_cmd, _be, _pos):
+        res = input_tools.keyboard_type("sudo rm -rf /")
+        self.assertEqual(res["status"], "blocked")
+        mock_cmd.assert_not_called()
+
+    @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
+    @patch("tools.input_tools._detect_backend", return_value="ydotool")
+    @patch("tools.input_tools._run_cmd", return_value=(True, ""))
+    def test_keyboard_hotkey_ydotool(self, mock_cmd, _be, _pos):
+        res = input_tools.keyboard_hotkey(["ctrl", "c"])
+        self.assertEqual(res["status"], "ok")
+        mock_cmd.assert_called_once_with(["ydotool", "key", "ctrl+c"])
+
+    def test_all_new_tools_registered_in_schemas(self):
+        names = {t["function"]["name"] for t in schemas.get_openai_tools()}
+        expected = {
+            "locate_on_screen",
+            "get_cursor_position",
+            "mouse_move",
+            "mouse_click",
+            "mouse_drag",
+            "mouse_scroll",
+            "keyboard_type",
+            "keyboard_hotkey",
+            "wait_seconds",
+        }
+        self.assertTrue(expected.issubset(names))
+
+
+if __name__ == "__main__":
+    unittest.main()
