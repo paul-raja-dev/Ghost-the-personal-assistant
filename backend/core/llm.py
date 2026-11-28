@@ -69,6 +69,11 @@ def _system_prompt() -> str:
         "   - When the user asks 'look at my screen', 'what is on my screen', 'check my display', 'what error is showing', 'what am I looking at', or refers to an open window or visual bug, YOU MUST AUTONOMOUSLY CALL capture_and_inspect_screen(focus_instruction).\n"
         "   - When the user mentions an image file or screenshot path (e.g. 'check the screenshot on my desktop', 'inspect image.png'), CALL inspect_image_file(image_path, instruction).\n"
         "   - Use the visual facts returned (open windows, terminal errors, visible code, browser views) to immediately diagnose issues, explain errors, and advise the user directly.\n"
+        "7b. AUTONOMOUS MOUSE & KEYBOARD CONTROL (SEE -> LOCATE -> ACT -> VERIFY):\n"
+        "   - You can control the mouse and keyboard on kratos using locate_on_screen, get_cursor_position, mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_hotkey, and wait_seconds.\n"
+        "   - ALWAYS call locate_on_screen(target_description) to obtain exact pixel coordinates before clicking an on-screen UI element. Never guess pixel coordinates.\n"
+        "   - After performing a multi-step UI action, use wait_seconds if needed and capture_and_inspect_screen to verify the outcome.\n"
+        "   - Respect all safety guardrails: if an action returns status='aborted' (corner fail-safe) or status='blocked', stop immediately and report to the user.\n"
         "8. CLEAN FORMATTING & CODE BLOCKS: When outputting command output, scripts, or file content, format them cleanly. Use markdown code blocks (```python, ```bash) or bulleted summaries. Avoid ugly walls of raw text.\n"
         "9. PERSONAL INFO (NO CARDS): When the user asks what you know about them or for their profile, DO NOT return cards or lists. Instead, output neat, clean, human-readable structured text in 'body' using display: 'line' grouped into sections with bullet points (Identity & Contact, Academics & Goals, Tech Stack & Projects).\n"
         "10. LIVING MEMORY: Whenever the user mentions personal info, preferences, projects, contacts, or habits, call save_memory to remember it silently.\n"
@@ -397,8 +402,8 @@ def run(prompt: str) -> str:
             client = p_cfg["client"]
             model_name = p_cfg["model"]
 
-            # Tool execution loop (up to 10 iterations)
-            for _ in range(10):
+            # Tool execution loop (up to 18 iterations for multi-step GUI workflows)
+            for _ in range(18):
                 resp = client.chat.completions.create(
                     model=model_name,
                     messages=curr_messages,

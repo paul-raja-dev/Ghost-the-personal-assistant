@@ -13,7 +13,17 @@ from .system_tools import (
     inspect_project,
 )
 from .github_tools import investigate_github_discussion
-from .vision_tools import capture_and_inspect_screen, inspect_image_file
+from .vision_tools import capture_and_inspect_screen, inspect_image_file, locate_on_screen
+from .input_tools import (
+    get_cursor_position,
+    mouse_move,
+    mouse_click,
+    mouse_drag,
+    mouse_scroll,
+    keyboard_type,
+    keyboard_hotkey,
+    wait_seconds,
+)
 from .email_tools import (
     list_inbox,
     read_email_details,
@@ -45,6 +55,16 @@ TOOLS = [
     # Vision & Screen Awareness
     capture_and_inspect_screen,
     inspect_image_file,
+    locate_on_screen,
+    # Autonomous Mouse & Keyboard Control
+    get_cursor_position,
+    mouse_move,
+    mouse_click,
+    mouse_drag,
+    mouse_scroll,
+    keyboard_type,
+    keyboard_hotkey,
+    wait_seconds,
     # GitHub PR & Issue Discussion Investigation
     investigate_github_discussion,
     # System & Live Filesystem Operations
@@ -79,6 +99,15 @@ __all__ = [
     "execute_confirmed_send",
     "capture_and_inspect_screen",
     "inspect_image_file",
+    "locate_on_screen",
+    "get_cursor_position",
+    "mouse_move",
+    "mouse_click",
+    "mouse_drag",
+    "mouse_scroll",
+    "keyboard_type",
+    "keyboard_hotkey",
+    "wait_seconds",
     "investigate_github_discussion",
     "execute_command",
     "read_file",
