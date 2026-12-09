@@ -30,13 +30,14 @@ class TestInputSafety(unittest.TestCase):
 
 
 class TestVisionLocate(unittest.TestCase):
+    @patch("tools.vision_tools._refine_coords_with_zoom", return_value=(960, 300))
     @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
     @patch("tools.vision_tools._capture_screen_bytes", return_value=(b"fakepng", None))
     @patch(
         "tools.vision_tools._run_vision_prompt",
         return_value=('```json\n{"found": true, "x_norm": 500, "y_norm": 250, "confidence": "high", "element": "Search Bar"}\n```', None),
     )
-    def test_locate_on_screen_maps_normalized_coords(self, _vis, _cap, _res):
+    def test_locate_on_screen_maps_normalized_coords(self, _vis, _cap, _res, _ref):
         res = vision_tools.locate_on_screen("Search Bar")
         self.assertEqual(res["status"], "ok")
         self.assertTrue(res["found"])
@@ -65,19 +66,20 @@ class TestInputTools(unittest.TestCase):
         self.assertIn("fail-safe", res["message"].lower())
 
     @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
-    @patch("tools.input_tools._detect_backend", return_value="ydotool")
+    @patch("tools.input_tools._detect_mouse_backend", return_value="uinput_abs")
     @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
-    @patch("tools.input_tools._run_cmd", return_value=(True, ""))
-    def test_mouse_move_clamps_bounds_ydotool(self, mock_cmd, _res, _be, _pos):
+    @patch("tools.input_tools._get_uinput_mouse")
+    def test_mouse_move_clamps_bounds_uinput(self, mock_get_dev, _res, _be, _pos):
+        mock_dev = mock_get_dev.return_value
         res = input_tools.mouse_move(2500, -50)
         self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["backend"], "ydotool")
+        self.assertEqual(res["backend"], "uinput_abs")
         self.assertEqual(res["x"], 1919)
         self.assertEqual(res["y"], 0)
-        mock_cmd.assert_called_once_with(["ydotool", "mousemove", "--absolute", "-x", "1919", "-y", "0"])
+        mock_dev.move_abs.assert_called_once_with(1919, 0)
 
     @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
-    @patch("tools.input_tools._detect_backend", return_value="xdotool")
+    @patch("tools.input_tools._detect_mouse_backend", return_value="xdotool")
     @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
     @patch("tools.input_tools._run_cmd", return_value=(True, ""))
     def test_mouse_click_xdotool(self, mock_cmd, _res, _be, _pos):
@@ -87,7 +89,7 @@ class TestInputTools(unittest.TestCase):
         self.assertEqual(mock_cmd.call_count, 2)
 
     @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
-    @patch("tools.input_tools._detect_backend", return_value="ydotool")
+    @patch("tools.input_tools._detect_keyboard_backend", return_value="ydotool")
     @patch("tools.input_tools._run_cmd", return_value=(True, ""))
     def test_keyboard_type_blocks_dangerous_text(self, mock_cmd, _be, _pos):
         res = input_tools.keyboard_type("sudo rm -rf /")
@@ -95,12 +97,12 @@ class TestInputTools(unittest.TestCase):
         mock_cmd.assert_not_called()
 
     @patch("tools.input_tools._query_cursor_xy", return_value=(400, 400))
-    @patch("tools.input_tools._detect_backend", return_value="ydotool")
+    @patch("tools.input_tools._detect_keyboard_backend", return_value="ydotool")
     @patch("tools.input_tools._run_cmd", return_value=(True, ""))
     def test_keyboard_hotkey_ydotool(self, mock_cmd, _be, _pos):
         res = input_tools.keyboard_hotkey(["ctrl", "c"])
         self.assertEqual(res["status"], "ok")
-        mock_cmd.assert_called_once_with(["ydotool", "key", "ctrl+c"])
+        mock_cmd.assert_called_once_with(["ydotool", "key", "--delay", "20", "ctrl+c"])
 
     def test_all_new_tools_registered_in_schemas(self):
         names = {t["function"]["name"] for t in schemas.get_openai_tools()}
