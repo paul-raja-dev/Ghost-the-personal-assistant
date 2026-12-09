@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 
@@ -43,9 +44,23 @@ def get_screen_resolution() -> Tuple[int, int]:
     return 1920, 1200
 
 
+def _signal_ui_window(action: str) -> None:
+    """Notify the Electron UI bridge to hide/show Ghost's popup window around screen capture."""
+    ui_url = os.environ.get("GHOST_UI_URL", "").strip().rstrip("/")
+    if not ui_url:
+        return
+    try:
+        with urllib.request.urlopen(f"{ui_url}/{action}", timeout=1.5) as resp:
+            resp.read()
+    except Exception:
+        # Never block screen capture if UI bridge is unavailable (e.g. CLI mode)
+        pass
+
+
 def _capture_screen_bytes() -> Tuple[Optional[bytes], Optional[str]]:
     """Capture a live screenshot via gnome-screenshot and immediately purge the temp file."""
     temp_path = Path("/tmp/ghost_screen.png")
+    _signal_ui_window("hide")
     try:
         proc = subprocess.run(
             ["gnome-screenshot", "-f", str(temp_path)],
@@ -67,6 +82,7 @@ def _capture_screen_bytes() -> Tuple[Optional[bytes], Optional[str]]:
     except Exception as exc:
         return None, f"Failed to capture screen: {exc}"
     finally:
+        _signal_ui_window("show")
         if temp_path.exists():
             try:
                 temp_path.unlink()
