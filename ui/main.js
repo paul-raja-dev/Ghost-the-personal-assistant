@@ -10,9 +10,11 @@ app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('ozone-platform', 'x11');
 
 let mainWindow = null;
+let overlayWindow = null;
 let resizeInterval = null;
 let uiControlServer = null;
 let uiControlPort = null;
+let guiSessionActive = false;
 const stateFile = path.join(os.homedir(), '.config', 'ghost', 'window-state.json');
 
 function animateWindowOpacity(targetWindow, steps, stepMs, done) {
@@ -33,6 +35,75 @@ function animateWindowOpacity(targetWindow, steps, stepMs, done) {
   tick();
 }
 
+function hideMainWindowSmooth(done) {
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+    done();
+    return;
+  }
+  animateWindowOpacity(mainWindow, [0.65, 0.3, 0], 30, () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.hide();
+    }
+    // Allow compositor one frame cycle to clear the window before capture/action
+    setTimeout(done, 60);
+  });
+}
+
+function showMainWindowSmooth(done) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    done();
+    return;
+  }
+  if (mainWindow.isVisible()) {
+    mainWindow.setOpacity(1);
+    mainWindow.focus();
+    done();
+    return;
+  }
+  mainWindow.setOpacity(0);
+  mainWindow.show();
+  mainWindow.focus();
+  animateWindowOpacity(mainWindow, [0.35, 0.7, 1], 25, done);
+}
+
+function ensureOverlayWindow(onReady) {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    onReady(overlayWindow);
+    return;
+  }
+  const { width, height } = screen.getPrimaryDisplay().bounds;
+  overlayWindow = new BrowserWindow({
+    x: 0,
+    y: 0,
+    width,
+    height,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    focusable: false,
+    skipTaskbar: true,
+    resizable: false,
+    movable: false,
+    hasShadow: false,
+    show: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+    },
+  });
+  overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+  overlayWindow.loadFile(path.join(__dirname, 'overlay.html'));
+  overlayWindow.webContents.once('did-finish-load', () => {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      onReady(overlayWindow);
+    }
+  });
+  overlayWindow.on('closed', () => {
+    overlayWindow = null;
+  });
+}
+
 function startUiControlServer() {
   if (uiControlServer) return;
   uiControlServer = http.createServer((req, res) => {
@@ -41,28 +112,55 @@ function startUiControlServer() {
       res.end('{"ok":true}');
     };
 
+    if (req.url === '/gui/begin') {
+      guiSessionActive = true;
+      hideMainWindowSmooth(respondOk);
+      return;
+    }
+
+    if (req.url === '/gui/end') {
+      guiSessionActive = false;
+      showMainWindowSmooth(respondOk);
+      return;
+    }
+
     if (req.url === '/hide') {
-      if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
-        respondOk();
-        return;
-      }
-      animateWindowOpacity(mainWindow, [0.65, 0.3, 0], 30, () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.hide();
-        }
-        // Allow compositor one frame cycle to clear the window before capture
-        setTimeout(respondOk, 60);
-      });
+      hideMainWindowSmooth(respondOk);
       return;
     }
 
     if (req.url === '/show') {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.setOpacity(0);
-        mainWindow.show();
-        mainWindow.focus();
-        animateWindowOpacity(mainWindow, [0.35, 0.7, 1], 25, respondOk);
+      if (guiSessionActive) {
+        respondOk();
         return;
+      }
+      showMainWindowSmooth(respondOk);
+      return;
+    }
+
+    if (req.url === '/overlay/draw') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk.toString(); });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          ensureOverlayWindow((win) => {
+            if (!win.isVisible()) win.showInactive();
+            win.webContents.send('overlay:draw', payload);
+            respondOk();
+          });
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err.message }));
+        }
+      });
+      return;
+    }
+
+    if (req.url === '/overlay/clear') {
+      if (overlayWindow && !overlayWindow.isDestroyed()) {
+        overlayWindow.webContents.send('overlay:clear');
+        overlayWindow.hide();
       }
       respondOk();
       return;
@@ -378,10 +476,20 @@ if (!gotTheLock) {
     });
   });
 
+  ipcMain.on('overlay:idle', () => {
+    if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
+      overlayWindow.hide();
+    }
+  });
+
   ipcMain.handle('ghost:close-window', () => {
     if (resizeInterval) {
       clearInterval(resizeInterval);
       resizeInterval = null;
+    }
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      try { overlayWindow.close(); } catch (e) {}
+      overlayWindow = null;
     }
     if (uiControlServer) {
       try { uiControlServer.close(); } catch (e) {}
