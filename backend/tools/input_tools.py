@@ -1,12 +1,16 @@
 """Ghost Autonomous Mouse & Keyboard Control Tools for Linux (kratos).
 
-Supports Wayland-universal input via `ydotool` (/dev/uinput) when configured,
-with automatic fallback to `xdotool` on XWayland (DISPLAY=:0).
+Uses Linux /dev/uinput (EV_ABS absolute tablet + buttons + wheel) for 1:1
+pixel-accurate pointer control across GNOME Wayland & XWayland, `ydotool` 0.1.8
+for keyboard input, and `xdotool` as XWayland fallback.
 Enforces safety guardrails and a (0, 0) top-left corner fail-safe.
 """
+import atexit
+import fcntl
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -19,6 +23,39 @@ if str(backend_root) not in sys.path:
 
 from core import safety
 from tools import vision_tools
+
+# Linux <linux/uinput.h> & <linux/input-event-codes.h> constants (x86_64)
+_UI_DEV_CREATE = 0x5501
+_UI_DEV_DESTROY = 0x5502
+_UI_DEV_SETUP = 0x405C5503
+_UI_ABS_SETUP = 0x401C5504
+_UI_SET_EVBIT = 0x40045564
+_UI_SET_KEYBIT = 0x40045565
+_UI_SET_RELBIT = 0x40045566
+_UI_SET_ABSBIT = 0x40045567
+_UI_SET_PROPBIT = 0x4004556E
+
+_EV_SYN = 0x00
+_EV_KEY = 0x01
+_EV_REL = 0x02
+_EV_ABS = 0x03
+_SYN_REPORT = 0x00
+
+_ABS_X = 0x00
+_ABS_Y = 0x01
+_REL_HWHEEL = 0x06
+_REL_WHEEL = 0x08
+
+_BTN_LEFT = 0x110
+_BTN_RIGHT = 0x111
+_BTN_MIDDLE = 0x112
+_INPUT_PROP_DIRECT = 0x01
+
+_UINPUT_BTN_MAP: Dict[str, int] = {
+    "left": _BTN_LEFT,
+    "right": _BTN_RIGHT,
+    "middle": _BTN_MIDDLE,
+}
 
 _XDOTOOL_KEY_MAP: Dict[str, str] = {
     "ctrl": "ctrl",
@@ -50,18 +87,140 @@ _XDOTOOL_KEY_MAP: Dict[str, str] = {
     "insert": "Insert",
 }
 
-_BUTTON_MAP: Dict[str, int] = {
-    "left": 1,
-    "middle": 2,
-    "right": 3,
+_BUTTON_MAP: Dict[str, int] = {"left": 1, "middle": 2, "right": 3}
+_SCROLL_BUTTON_MAP: Dict[str, int] = {"up": 4, "down": 5, "left": 6, "right": 7}
+
+_ALLOWED_GUI_APPS: Dict[str, List[str]] = {
+    "firefox": ["firefox"],
+    "google-chrome": ["google-chrome"],
+    "chromium": ["chromium"],
+    "nautilus": ["nautilus"],
+    "files": ["nautilus"],
+    "code": ["code"],
+    "vscode": ["code"],
+    "gnome-terminal": ["gnome-terminal"],
+    "terminal": ["gnome-terminal"],
+    "gedit": ["gedit"],
+    "spotify": ["spotify"],
 }
 
-_SCROLL_BUTTON_MAP: Dict[str, int] = {
-    "up": 4,
-    "down": 5,
-    "left": 6,
-    "right": 7,
-}
+
+class _UInputMouse:
+    """Persistent virtual EV_ABS pointer over /dev/uinput for 1:1 pixel accuracy on Wayland."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(self.fd, _UI_SET_EVBIT, _EV_KEY)
+            fcntl.ioctl(self.fd, _UI_SET_KEYBIT, _BTN_LEFT)
+            fcntl.ioctl(self.fd, _UI_SET_KEYBIT, _BTN_RIGHT)
+            fcntl.ioctl(self.fd, _UI_SET_KEYBIT, _BTN_MIDDLE)
+
+            fcntl.ioctl(self.fd, _UI_SET_EVBIT, _EV_ABS)
+            fcntl.ioctl(self.fd, _UI_SET_ABSBIT, _ABS_X)
+            fcntl.ioctl(self.fd, _UI_SET_ABSBIT, _ABS_Y)
+
+            fcntl.ioctl(self.fd, _UI_SET_EVBIT, _EV_REL)
+            fcntl.ioctl(self.fd, _UI_SET_RELBIT, _REL_WHEEL)
+            fcntl.ioctl(self.fd, _UI_SET_RELBIT, _REL_HWHEEL)
+
+            fcntl.ioctl(self.fd, _UI_SET_PROPBIT, _INPUT_PROP_DIRECT)
+
+            # struct uinput_abs_setup { u16 code; u16 pad; input_absinfo(6 x i32); }
+            abs_x = struct.pack("=HHiiiiii", _ABS_X, 0, 0, 0, self.width - 1, 0, 0, 1)
+            abs_y = struct.pack("=HHiiiiii", _ABS_Y, 0, 0, 0, self.height - 1, 0, 0, 1)
+            fcntl.ioctl(self.fd, _UI_ABS_SETUP, abs_x)
+            fcntl.ioctl(self.fd, _UI_ABS_SETUP, abs_y)
+
+            # struct uinput_setup { input_id(4 x u16); char name[80]; u32 ff_effects_max; }
+            setup = struct.pack("=HHHH80sI", 0x03, 0x1D6B, 0x0101, 1, b"Ghost Virtual Pointer", 0)
+            fcntl.ioctl(self.fd, _UI_DEV_SETUP, setup)
+            fcntl.ioctl(self.fd, _UI_DEV_CREATE)
+            time.sleep(0.08)
+        except Exception:
+            os.close(self.fd)
+            raise
+
+    def _emit(self, ev_type: int, code: int, value: int) -> None:
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        os.write(self.fd, struct.pack("=llHHi", sec, usec, ev_type, code, int(value)))
+
+    def _syn(self) -> None:
+        self._emit(_EV_SYN, _SYN_REPORT, 0)
+
+    def move_abs(self, x: int, y: int) -> None:
+        self._emit(_EV_ABS, _ABS_X, x)
+        self._emit(_EV_ABS, _ABS_Y, y)
+        self._syn()
+
+    def button_down(self, btn_name: str) -> None:
+        self._emit(_EV_KEY, _UINPUT_BTN_MAP[btn_name], 1)
+        self._syn()
+
+    def button_up(self, btn_name: str) -> None:
+        self._emit(_EV_KEY, _UINPUT_BTN_MAP[btn_name], 0)
+        self._syn()
+
+    def click(self, btn_name: str, repeat: int = 1) -> None:
+        for i in range(repeat):
+            self.button_down(btn_name)
+            time.sleep(0.025)
+            self.button_up(btn_name)
+            if i + 1 < repeat:
+                time.sleep(0.06)
+
+    def scroll(self, direction: str, ticks: int) -> None:
+        if direction in ("up", "down"):
+            code = _REL_WHEEL
+            step = 1 if direction == "up" else -1
+        else:
+            code = _REL_HWHEEL
+            step = 1 if direction == "right" else -1
+        for _ in range(ticks):
+            self._emit(_EV_REL, code, step)
+            self._syn()
+            time.sleep(0.02)
+
+    def close(self) -> None:
+        if getattr(self, "fd", None) is not None:
+            try:
+                fcntl.ioctl(self.fd, _UI_DEV_DESTROY)
+            except Exception:
+                pass
+            try:
+                os.close(self.fd)
+            except Exception:
+                pass
+            self.fd = None
+
+
+_UINPUT_INSTANCE: Optional[_UInputMouse] = None
+
+
+def _get_uinput_mouse() -> Optional[_UInputMouse]:
+    global _UINPUT_INSTANCE
+    if _UINPUT_INSTANCE is not None:
+        return _UINPUT_INSTANCE
+    if not os.access("/dev/uinput", os.W_OK):
+        return None
+    try:
+        w, h = vision_tools.get_screen_resolution()
+        _UINPUT_INSTANCE = _UInputMouse(w, h)
+        return _UINPUT_INSTANCE
+    except Exception:
+        return None
+
+
+@atexit.register
+def _cleanup_uinput() -> None:
+    global _UINPUT_INSTANCE
+    if _UINPUT_INSTANCE is not None:
+        _UINPUT_INSTANCE.close()
+        _UINPUT_INSTANCE = None
 
 
 def _x11_env() -> dict:
@@ -70,13 +229,17 @@ def _x11_env() -> dict:
     return env
 
 
-def _detect_backend() -> Optional[str]:
-    """Select the active input backend: ydotool (Wayland+X11) or xdotool (XWayland)."""
-    if shutil.which("ydotool"):
-        uinput_ok = os.access("/dev/uinput", os.W_OK)
-        socket_path = os.environ.get("YDOTOOL_SOCKET", "/tmp/.ydotool_socket")
-        if uinput_ok or os.path.exists(socket_path):
-            return "ydotool"
+def _detect_mouse_backend() -> Optional[str]:
+    if os.access("/dev/uinput", os.W_OK):
+        return "uinput_abs"
+    if shutil.which("xdotool"):
+        return "xdotool"
+    return None
+
+
+def _detect_keyboard_backend() -> Optional[str]:
+    if shutil.which("ydotool") and os.access("/dev/uinput", os.W_OK):
+        return "ydotool"
     if shutil.which("xdotool"):
         return "xdotool"
     return None
@@ -134,15 +297,20 @@ def _check_failsafe() -> Optional[dict]:
 def _backend_unavailable_error() -> dict:
     return {
         "status": "error",
-        "message": (
-            "No GUI input backend available. Install ydotool (Wayland + X11) or xdotool (X11/XWayland)."
-        ),
+        "message": "No GUI input backend available. Ensure /dev/uinput is writable or xdotool is installed.",
     }
 
 
 def _move_pointer(backend: str, x: int, y: int) -> Tuple[bool, str]:
-    if backend == "ydotool":
-        return _run_cmd(["ydotool", "mousemove", "--absolute", "-x", str(x), "-y", str(y)])
+    if backend == "uinput_abs":
+        dev = _get_uinput_mouse()
+        if dev is None:
+            return False, "Could not open /dev/uinput device."
+        try:
+            dev.move_abs(x, y)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
     return _run_cmd(["xdotool", "mousemove", "--sync", str(x), str(y)])
 
 
@@ -162,7 +330,7 @@ def get_cursor_position() -> dict:
     Returns:
         Dict containing current x, y, screen_width, screen_height, and backend.
     """
-    backend = _detect_backend()
+    backend = _detect_mouse_backend()
     w, h = vision_tools.get_screen_resolution()
     pos = _query_cursor_xy()
     if pos is None:
@@ -186,7 +354,7 @@ def get_cursor_position() -> dict:
 
 
 def mouse_move(x: int, y: int) -> dict:
-    """Move the mouse cursor to absolute screen coordinates (x, y) on kratos.
+    """Move the mouse cursor to exact absolute screen coordinates (x, y) on kratos.
 
     Args:
         x: Horizontal pixel coordinate (0 is left edge).
@@ -199,7 +367,7 @@ def mouse_move(x: int, y: int) -> dict:
     if fs:
         return fs
 
-    backend = _detect_backend()
+    backend = _detect_mouse_backend()
     if not backend:
         return _backend_unavailable_error()
 
@@ -239,14 +407,13 @@ def mouse_click(
     if fs:
         return fs
 
-    backend = _detect_backend()
+    backend = _detect_mouse_backend()
     if not backend:
         return _backend_unavailable_error()
 
     btn_name = (button or "left").strip().lower()
     if btn_name not in _BUTTON_MAP:
         return {"status": "error", "message": f"Unsupported mouse button '{button}'. Use left, right, or middle."}
-    btn_code = _BUTTON_MAP[btn_name]
     repeat = max(1, min(3, int(clicks)))
 
     moved_to = None
@@ -256,17 +423,22 @@ def mouse_click(
         if not ok:
             return {"status": "error", "message": f"mouse_click move failed ({backend}): {err}"}
         moved_to = (cx, cy)
+        time.sleep(0.03)
 
-    if backend == "ydotool":
-        ydo_btn = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}[btn_name]
-        cmd = ["ydotool", "click", "--repeat", str(repeat), ydo_btn]
+    if backend == "uinput_abs":
+        dev = _get_uinput_mouse()
+        if dev is None:
+            return {"status": "error", "message": "Could not open /dev/uinput device."}
+        try:
+            dev.click(btn_name, repeat=repeat)
+        except Exception as exc:
+            return {"status": "error", "message": f"mouse_click failed (uinput_abs): {exc}"}
     else:
-        cmd = ["xdotool", "click", "--repeat", str(repeat), str(btn_code)]
+        ok, err = _run_cmd(["xdotool", "click", "--repeat", str(repeat), str(_BUTTON_MAP[btn_name])])
+        if not ok:
+            return {"status": "error", "message": f"mouse_click failed (xdotool): {err}"}
 
-    ok, err = _run_cmd(cmd)
-    if not ok:
-        return {"status": "error", "message": f"mouse_click failed ({backend}): {err}"}
-
+    vision_tools.invalidate_screen_cache()
     return {
         "status": "ok",
         "backend": backend,
@@ -300,32 +472,33 @@ def mouse_drag(
     if fs:
         return fs
 
-    backend = _detect_backend()
+    backend = _detect_mouse_backend()
     if not backend:
         return _backend_unavailable_error()
 
     btn_name = (button or "left").strip().lower()
     if btn_name not in _BUTTON_MAP:
         return {"status": "error", "message": f"Unsupported mouse button '{button}'."}
-    btn_code = _BUTTON_MAP[btn_name]
 
     sx, sy, _, _ = _clamp_coords(start_x, start_y)
     ex, ey, _, _ = _clamp_coords(end_x, end_y)
 
-    if backend == "ydotool":
-        down_code = {"left": "0x40", "right": "0x41", "middle": "0x42"}[btn_name]
-        up_code = {"left": "0x80", "right": "0x81", "middle": "0x82"}[btn_name]
-        steps = [
-            (["ydotool", "mousemove", "--absolute", "-x", str(sx), "-y", str(sy)]),
-            (["ydotool", "click", down_code]),
-            (["ydotool", "mousemove", "--absolute", "-x", str(ex), "-y", str(ey)]),
-            (["ydotool", "click", up_code]),
-        ]
-        for cmd in steps:
-            ok, err = _run_cmd(cmd)
-            if not ok:
-                return {"status": "error", "message": f"mouse_drag failed (ydotool): {err}"}
+    if backend == "uinput_abs":
+        dev = _get_uinput_mouse()
+        if dev is None:
+            return {"status": "error", "message": "Could not open /dev/uinput device."}
+        try:
+            dev.move_abs(sx, sy)
+            time.sleep(0.03)
+            dev.button_down(btn_name)
+            time.sleep(0.04)
+            dev.move_abs(ex, ey)
+            time.sleep(0.04)
+            dev.button_up(btn_name)
+        except Exception as exc:
+            return {"status": "error", "message": f"mouse_drag failed (uinput_abs): {exc}"}
     else:
+        btn_code = _BUTTON_MAP[btn_name]
         ok, err = _run_cmd([
             "xdotool", "mousemove", "--sync", str(sx), str(sy),
             "mousedown", str(btn_code),
@@ -335,6 +508,7 @@ def mouse_drag(
         if not ok:
             return {"status": "error", "message": f"mouse_drag failed (xdotool): {err}"}
 
+    vision_tools.invalidate_screen_cache()
     return {
         "status": "ok",
         "backend": backend,
@@ -365,7 +539,7 @@ def mouse_scroll(
     if fs:
         return fs
 
-    backend = _detect_backend()
+    backend = _detect_mouse_backend()
     if not backend:
         return _backend_unavailable_error()
 
@@ -381,21 +555,21 @@ def mouse_scroll(
         if not ok:
             return {"status": "error", "message": f"mouse_scroll move failed ({backend}): {err}"}
 
-    if backend == "ydotool":
-        if dir_name in ("up", "down"):
-            val = ticks if dir_name == "up" else -ticks
-            cmd = ["ydotool", "mousemove", "-w", "--", "0", str(val)]
-        else:
-            val = -ticks if dir_name == "left" else ticks
-            cmd = ["ydotool", "mousemove", "-w", "--", str(val), "0"]
+    if backend == "uinput_abs":
+        dev = _get_uinput_mouse()
+        if dev is None:
+            return {"status": "error", "message": "Could not open /dev/uinput device."}
+        try:
+            dev.scroll(dir_name, ticks)
+        except Exception as exc:
+            return {"status": "error", "message": f"mouse_scroll failed (uinput_abs): {exc}"}
     else:
         btn = _SCROLL_BUTTON_MAP[dir_name]
-        cmd = ["xdotool", "click", "--repeat", str(ticks), str(btn)]
+        ok, err = _run_cmd(["xdotool", "click", "--repeat", str(ticks), str(btn)])
+        if not ok:
+            return {"status": "error", "message": f"mouse_scroll failed (xdotool): {err}"}
 
-    ok, err = _run_cmd(cmd)
-    if not ok:
-        return {"status": "error", "message": f"mouse_scroll failed ({backend}): {err}"}
-
+    vision_tools.invalidate_screen_cache()
     return {
         "status": "ok",
         "backend": backend,
@@ -425,13 +599,13 @@ def keyboard_type(text: str, interval_ms: int = 12) -> dict:
     if check["tier"] == "blocked":
         return {"status": "blocked", "message": check["reason"]}
 
-    backend = _detect_backend()
+    backend = _detect_keyboard_backend()
     if not backend:
         return _backend_unavailable_error()
 
     delay = max(0, min(100, int(interval_ms)))
     if backend == "ydotool":
-        cmd = ["ydotool", "type", "--key-delay", str(delay), "--", text]
+        cmd = ["ydotool", "type", "--delay", "20", "--key-delay", str(delay), "--", text]
     else:
         cmd = ["xdotool", "type", "--clearmodifiers", "--delay", str(delay), "--", text]
 
@@ -439,6 +613,7 @@ def keyboard_type(text: str, interval_ms: int = 12) -> dict:
     if not ok:
         return {"status": "error", "message": f"keyboard_type failed ({backend}): {err}"}
 
+    vision_tools.invalidate_screen_cache()
     return {
         "status": "ok",
         "backend": backend,
@@ -466,13 +641,13 @@ def keyboard_hotkey(keys: List[str]) -> dict:
     if check["tier"] == "blocked":
         return {"status": "blocked", "message": check["reason"]}
 
-    backend = _detect_backend()
+    backend = _detect_keyboard_backend()
     if not backend:
         return _backend_unavailable_error()
 
     if backend == "ydotool":
         combo = "+".join(k.strip().lower() for k in keys if k and k.strip())
-        cmd = ["ydotool", "key", combo]
+        cmd = ["ydotool", "key", "--delay", "20", combo]
     else:
         mapped = [_map_xdotool_key(k) for k in keys if k and k.strip()]
         combo = "+".join(mapped)
@@ -482,6 +657,7 @@ def keyboard_hotkey(keys: List[str]) -> dict:
     if not ok:
         return {"status": "error", "message": f"keyboard_hotkey failed ({backend}): {err}"}
 
+    vision_tools.invalidate_screen_cache()
     return {
         "status": "ok",
         "backend": backend,
@@ -500,22 +676,8 @@ def wait_seconds(seconds: float = 1.0) -> dict:
     """
     clamped = max(0.1, min(10.0, float(seconds)))
     time.sleep(clamped)
+    vision_tools.invalidate_screen_cache()
     return {"status": "ok", "waited_seconds": clamped}
-
-
-_ALLOWED_GUI_APPS = {
-    "firefox": ["firefox"],
-    "google-chrome": ["google-chrome"],
-    "chromium": ["chromium"],
-    "nautilus": ["nautilus"],
-    "files": ["nautilus"],
-    "code": ["code"],
-    "vscode": ["code"],
-    "gnome-terminal": ["gnome-terminal"],
-    "terminal": ["gnome-terminal"],
-    "gedit": ["gedit"],
-    "spotify": ["spotify"],
-}
 
 
 def open_app_or_url(target: str) -> dict:
@@ -557,6 +719,7 @@ def open_app_or_url(target: str) -> dict:
             start_new_session=True,
             env=env,
         )
+        vision_tools.invalidate_screen_cache()
         return {"status": "ok", "launched": raw, "pid": proc.pid}
     except Exception as exc:
         return {"status": "error", "message": f"Failed to launch '{raw}': {exc}"}
