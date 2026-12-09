@@ -106,6 +106,9 @@ class TestInputTools(unittest.TestCase):
         names = {t["function"]["name"] for t in schemas.get_openai_tools()}
         expected = {
             "locate_on_screen",
+            "locate_all_on_screen",
+            "highlight_on_screen",
+            "clear_screen_overlay",
             "get_cursor_position",
             "mouse_move",
             "mouse_click",
@@ -114,8 +117,38 @@ class TestInputTools(unittest.TestCase):
             "keyboard_type",
             "keyboard_hotkey",
             "wait_seconds",
+            "open_app_or_url",
         }
         self.assertTrue(expected.issubset(names))
+
+    @patch("tools.input_tools.subprocess.Popen")
+    def test_open_app_or_url_launches_https(self, mock_popen):
+        mock_popen.return_value.pid = 4242
+        res = input_tools.open_app_or_url("https://www.youtube.com/results?search_query=lofi")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["pid"], 4242)
+        mock_popen.assert_called_once()
+
+    def test_open_app_or_url_rejects_unknown_app(self):
+        res = input_tools.open_app_or_url("rm_everything_app")
+        self.assertEqual(res["status"], "error")
+
+    @patch("tools.vision_tools.get_screen_resolution", return_value=(1920, 1200))
+    @patch("tools.vision_tools._capture_screen_bytes", return_value=(b"fakepng", None))
+    @patch(
+        "tools.vision_tools._run_vision_prompt",
+        return_value=(
+            '{"targets": [{"element": "Name", "found": true, "x_norm": 500, "y_norm": 250, "confidence": "high"}, {"element": "Missing", "found": false}]}',
+            None,
+        ),
+    )
+    def test_locate_all_on_screen_batch(self, _vis, _cap, _res):
+        res = vision_tools.locate_all_on_screen("Name, Missing")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(res["targets"]), 2)
+        self.assertEqual(res["targets"][0]["x"], 960)
+        self.assertEqual(res["targets"][0]["y"], 300)
+        self.assertFalse(res["targets"][1]["found"])
 
 
 if __name__ == "__main__":

@@ -80,8 +80,8 @@ class TestVisionTools(unittest.TestCase):
     def test_capture_screen_hides_and_shows_ui_bridge(self, mock_run, mock_urlopen):
         events = []
 
-        def fake_urlopen(url, timeout=1.5):
-            events.append(url)
+        def fake_urlopen(req_or_url, timeout=1.5):
+            events.append(getattr(req_or_url, "full_url", req_or_url))
             ctx = MagicMock()
             ctx.__enter__.return_value = MagicMock(read=MagicMock(return_value=b'{"ok":true}'))
             return ctx
