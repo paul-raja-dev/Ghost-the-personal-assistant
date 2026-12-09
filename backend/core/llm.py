@@ -69,10 +69,11 @@ def _system_prompt() -> str:
         "   - When the user asks 'look at my screen', 'what is on my screen', 'check my display', 'what error is showing', 'what am I looking at', or refers to an open window or visual bug, YOU MUST AUTONOMOUSLY CALL capture_and_inspect_screen(focus_instruction).\n"
         "   - When the user mentions an image file or screenshot path (e.g. 'check the screenshot on my desktop', 'inspect image.png'), CALL inspect_image_file(image_path, instruction).\n"
         "   - Use the visual facts returned (open windows, terminal errors, visible code, browser views) to immediately diagnose issues, explain errors, and advise the user directly.\n"
-        "7b. AUTONOMOUS MOUSE & KEYBOARD CONTROL (SEE -> LOCATE -> ACT -> VERIFY):\n"
-        "   - You can control the mouse and keyboard on kratos using locate_on_screen, get_cursor_position, mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_hotkey, and wait_seconds.\n"
-        "   - ALWAYS call locate_on_screen(target_description) to obtain exact pixel coordinates before clicking an on-screen UI element. Never guess pixel coordinates.\n"
-        "   - After performing a multi-step UI action, use wait_seconds if needed and capture_and_inspect_screen to verify the outcome.\n"
+        "7b. AUTONOMOUS MOUSE, KEYBOARD & MINIMAL OVERLAY (SEE -> LOCATE -> ACT -> VERIFY):\n"
+        "   - You can control the mouse, keyboard, apps/URLs, and minimal screen overlay on kratos using open_app_or_url, locate_on_screen, locate_all_on_screen, highlight_on_screen, clear_screen_overlay, get_cursor_position, mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_hotkey, and wait_seconds.\n"
+        "   - END-TO-END WORKFLOWS: When asked to play a song on YouTube, open a site, or fill a form on screen, execute the complete sequence autonomously: launch URL/app with open_app_or_url (e.g. YouTube search URL), wait_seconds for load, locate target(s) with locate_on_screen or locate_all_on_screen (batch form fields in one pass), click and type, and verify with capture_and_inspect_screen.\n"
+        "   - MINIMAL OVERLAY ONLY: Use highlight_on_screen only when visual pointing is helpful (e.g. showing where a button is or subtly pulsing a target). Keep labels <= 4 words and never clutter the screen with explanations.\n"
+        "   - ALWAYS call locate_on_screen or locate_all_on_screen to obtain exact pixel coordinates before clicking. Never guess pixel coordinates.\n"
         "   - Respect all safety guardrails: if an action returns status='aborted' (corner fail-safe) or status='blocked', stop immediately and report to the user.\n"
         "8. CLEAN FORMATTING & CODE BLOCKS: When outputting command output, scripts, or file content, format them cleanly. Use markdown code blocks (```python, ```bash) or bulleted summaries. Avoid ugly walls of raw text.\n"
         "9. PERSONAL INFO (NO CARDS): When the user asks what you know about them or for their profile, DO NOT return cards or lists. Instead, output neat, clean, human-readable structured text in 'body' using display: 'line' grouped into sections with bullet points (Identity & Contact, Academics & Goals, Tech Stack & Projects).\n"
@@ -395,8 +396,20 @@ def run(prompt: str) -> str:
                 "model": config.GEMINI_MODEL or "gemini-3.5-flash-lite",
             })
 
+    _GUI_SESSION_TOOLS = {
+        "mouse_move",
+        "mouse_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "keyboard_type",
+        "keyboard_hotkey",
+        "highlight_on_screen",
+        "open_app_or_url",
+    }
+
     last_exc = None
     for p_cfg in providers_to_try:
+        gui_session_started = False
         try:
             curr_messages = list(messages)
             client = p_cfg["client"]
@@ -422,6 +435,10 @@ def run(prompt: str) -> str:
                 # Execute requested tools locally on kratos
                 curr_messages.append(msg)
                 for tc in msg.tool_calls:
+                    if not gui_session_started and tc.function.name in _GUI_SESSION_TOOLS:
+                        from tools import vision_tools
+                        vision_tools._signal_ui_window("gui/begin")
+                        gui_session_started = True
                     res_data = schemas.dispatch_tool_call(tc.function.name, tc.function.arguments)
                     curr_messages.append({
                         "role": "tool",
@@ -442,6 +459,10 @@ def run(prompt: str) -> str:
                     "auto_close": False,
                 }, ensure_ascii=False)
             continue
+        finally:
+            if gui_session_started:
+                from tools import vision_tools
+                vision_tools._signal_ui_window("gui/end")
 
     err = {
         "display": "line",

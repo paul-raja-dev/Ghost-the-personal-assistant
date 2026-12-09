@@ -13,7 +13,13 @@ from .system_tools import (
     inspect_project,
 )
 from .github_tools import investigate_github_discussion
-from .vision_tools import capture_and_inspect_screen, inspect_image_file, locate_on_screen
+from .vision_tools import (
+    capture_and_inspect_screen,
+    inspect_image_file,
+    locate_on_screen,
+    locate_all_on_screen,
+)
+from .overlay_tools import highlight_on_screen, clear_screen_overlay
 from .input_tools import (
     get_cursor_position,
     mouse_move,
@@ -23,6 +29,7 @@ from .input_tools import (
     keyboard_type,
     keyboard_hotkey,
     wait_seconds,
+    open_app_or_url,
 )
 from .email_tools import (
     list_inbox,
@@ -56,7 +63,11 @@ TOOLS = [
     capture_and_inspect_screen,
     inspect_image_file,
     locate_on_screen,
-    # Autonomous Mouse & Keyboard Control
+    locate_all_on_screen,
+    # Minimal On-Screen Overlay
+    highlight_on_screen,
+    clear_screen_overlay,
+    # Autonomous Mouse, Keyboard & App Control
     get_cursor_position,
     mouse_move,
     mouse_click,
@@ -65,6 +76,7 @@ TOOLS = [
     keyboard_type,
     keyboard_hotkey,
     wait_seconds,
+    open_app_or_url,
     # GitHub PR & Issue Discussion Investigation
     investigate_github_discussion,
     # System & Live Filesystem Operations
@@ -100,6 +112,9 @@ __all__ = [
     "capture_and_inspect_screen",
     "inspect_image_file",
     "locate_on_screen",
+    "locate_all_on_screen",
+    "highlight_on_screen",
+    "clear_screen_overlay",
     "get_cursor_position",
     "mouse_move",
     "mouse_click",
@@ -108,6 +123,7 @@ __all__ = [
     "keyboard_type",
     "keyboard_hotkey",
     "wait_seconds",
+    "open_app_or_url",
     "investigate_github_discussion",
     "execute_command",
     "read_file",
