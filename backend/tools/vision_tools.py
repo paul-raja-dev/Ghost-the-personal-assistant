@@ -6,8 +6,10 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
@@ -69,8 +71,29 @@ def _signal_ui_window(action: str, payload: Optional[dict] = None) -> bool:
         return False
 
 
-def _capture_screen_bytes() -> Tuple[Optional[bytes], Optional[str]]:
-    """Capture a live screenshot via gnome-screenshot and immediately purge the temp file."""
+_LAST_CAPTURE: Dict[str, Any] = {"bytes": None, "ts": 0.0, "dirty": True}
+
+
+def invalidate_screen_cache() -> None:
+    """Mark cached screen capture dirty after any GUI/input state change."""
+    _LAST_CAPTURE["dirty"] = True
+
+
+def _capture_screen_bytes(force_fresh: bool = False) -> Tuple[Optional[bytes], Optional[str]]:
+    """Capture a live screenshot via gnome-screenshot and immediately purge the temp file.
+
+    Reuses a recent (< 3.0s) clean capture when no input actions have occurred,
+    avoiding redundant screen flashes during multi-tool observations.
+    """
+    now = time.monotonic()
+    if (
+        not force_fresh
+        and not _LAST_CAPTURE["dirty"]
+        and _LAST_CAPTURE["bytes"] is not None
+        and (now - float(_LAST_CAPTURE["ts"])) < 3.0
+    ):
+        return _LAST_CAPTURE["bytes"], None
+
     temp_path = Path("/tmp/ghost_screen.png")
     _signal_ui_window("hide")
     try:
@@ -86,6 +109,9 @@ def _capture_screen_bytes() -> Tuple[Optional[bytes], Optional[str]]:
         img_bytes = temp_path.read_bytes()
         if not img_bytes:
             return None, "Captured screen image was empty."
+        _LAST_CAPTURE["bytes"] = img_bytes
+        _LAST_CAPTURE["ts"] = time.monotonic()
+        _LAST_CAPTURE["dirty"] = False
         return img_bytes, None
     except subprocess.TimeoutExpired:
         return None, "Screen capture timed out after 8 seconds."
@@ -250,11 +276,16 @@ def locate_on_screen(target_description: str) -> dict:
     x_px = max(0, min(width - 1, round(x_norm * width / 1000)))
     y_px = max(0, min(height - 1, round(y_norm * height / 1000)))
 
+    # Stage 2: 360x360 zoom-crop refinement for pixel-accurate hits on small UI buttons/X icons
+    refined_x, refined_y = _refine_coords_with_zoom(
+        img_bytes, target_description.strip(), x_px, y_px, width, height
+    )
+
     return {
         "status": "ok",
         "found": True,
-        "x": x_px,
-        "y": y_px,
+        "x": refined_x,
+        "y": refined_y,
         "x_norm": x_norm,
         "y_norm": y_norm,
         "screen_width": width,
@@ -262,6 +293,78 @@ def locate_on_screen(target_description: str) -> dict:
         "confidence": parsed.get("confidence", "medium"),
         "element": parsed.get("element", target_description.strip()),
     }
+
+
+def _refine_coords_with_zoom(
+    img_bytes: bytes,
+    target_description: str,
+    coarse_x: int,
+    coarse_y: int,
+    screen_w: int,
+    screen_h: int,
+    crop_size: int = 360,
+) -> Tuple[int, int]:
+    """Crop a 360x360 region around (coarse_x, coarse_y) via ffmpeg and refine exact center."""
+    if not shutil.which("ffmpeg") or not img_bytes:
+        return coarse_x, coarse_y
+
+    cw = min(crop_size, screen_w)
+    ch = min(crop_size, screen_h)
+    x0 = max(0, min(screen_w - cw, coarse_x - cw // 2))
+    y0 = max(0, min(screen_h - ch, coarse_y - ch // 2))
+
+    src_path = Path("/tmp/ghost_zoom_src.png")
+    crop_path = Path("/tmp/ghost_zoom_crop.png")
+    try:
+        src_path.write_bytes(img_bytes)
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", str(src_path),
+                "-vf", f"crop={cw}:{ch}:{x0}:{y0}",
+                str(crop_path),
+            ],
+            capture_output=True,
+            timeout=4,
+        )
+        if proc.returncode != 0 or not crop_path.exists():
+            return coarse_x, coarse_y
+        crop_bytes = crop_path.read_bytes()
+        if not crop_bytes:
+            return coarse_x, coarse_y
+
+        zoom_prompt = (
+            "You are looking at a zoomed-in crop of a UI region.\n"
+            f"Pinpoint the exact center of: {target_description}\n"
+            "Use normalized 0 to 1000 coordinates within THIS cropped image.\n"
+            'Return ONLY valid JSON: {"found": true, "x_norm": 500, "y_norm": 500} or {"found": false}'
+        )
+        raw_zoom, z_err = _run_vision_prompt(zoom_prompt, crop_bytes)
+        if z_err or not raw_zoom:
+            return coarse_x, coarse_y
+
+        cleaned = raw_zoom.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+        parsed = json.loads(cleaned)
+        if not parsed.get("found"):
+            return coarse_x, coarse_y
+
+        zx = max(0, min(1000, float(parsed["x_norm"])))
+        zy = max(0, min(1000, float(parsed["y_norm"])))
+        rx = max(0, min(screen_w - 1, round(x0 + zx * cw / 1000)))
+        ry = max(0, min(screen_h - 1, round(y0 + zy * ch / 1000)))
+        return rx, ry
+    except Exception:
+        return coarse_x, coarse_y
+    finally:
+        for p in (src_path, crop_path):
+            if p.exists():
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
 
 
 def locate_all_on_screen(targets_description: str) -> dict:
