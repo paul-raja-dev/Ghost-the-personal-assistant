@@ -501,3 +501,62 @@ def wait_seconds(seconds: float = 1.0) -> dict:
     clamped = max(0.1, min(10.0, float(seconds)))
     time.sleep(clamped)
     return {"status": "ok", "waited_seconds": clamped}
+
+
+_ALLOWED_GUI_APPS = {
+    "firefox": ["firefox"],
+    "google-chrome": ["google-chrome"],
+    "chromium": ["chromium"],
+    "nautilus": ["nautilus"],
+    "files": ["nautilus"],
+    "code": ["code"],
+    "vscode": ["code"],
+    "gnome-terminal": ["gnome-terminal"],
+    "terminal": ["gnome-terminal"],
+    "gedit": ["gedit"],
+    "spotify": ["spotify"],
+}
+
+
+def open_app_or_url(target: str) -> dict:
+    """Open a website URL in the default browser or launch a desktop application cleanly.
+
+    Non-blocking: returns immediately so Ghost can wait briefly and then interact with
+    the launched window using Vision and input tools.
+
+    Args:
+        target: A full URL (starting with http:// or https://) or a known app name
+                (e.g. 'firefox', 'vscode', 'terminal', 'files').
+
+    Returns:
+        Result dict confirming launch, or error if target is invalid/unsupported.
+    """
+    raw = (target or "").strip()
+    if not raw:
+        return {"status": "error", "message": "target cannot be empty."}
+
+    env = _x11_env()
+    if raw.startswith(("http://", "https://")):
+        cmd = ["xdg-open", raw]
+    else:
+        app_cmd = _ALLOWED_GUI_APPS.get(raw.lower())
+        if not app_cmd:
+            return {
+                "status": "error",
+                "message": f"Unsupported app '{raw}'. Pass an https:// URL or one of: {', '.join(sorted(_ALLOWED_GUI_APPS))}.",
+            }
+        if not shutil.which(app_cmd[0]):
+            return {"status": "error", "message": f"Application '{app_cmd[0]}' is not installed on kratos."}
+        cmd = app_cmd
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        return {"status": "ok", "launched": raw, "pid": proc.pid}
+    except Exception as exc:
+        return {"status": "error", "message": f"Failed to launch '{raw}': {exc}"}
