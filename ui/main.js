@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, screen, Menu, MenuItem } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const { spawn } = require('child_process');
 
@@ -10,7 +11,72 @@ app.commandLine.appendSwitch('ozone-platform', 'x11');
 
 let mainWindow = null;
 let resizeInterval = null;
+let uiControlServer = null;
+let uiControlPort = null;
 const stateFile = path.join(os.homedir(), '.config', 'ghost', 'window-state.json');
+
+function animateWindowOpacity(targetWindow, steps, stepMs, done) {
+  let idx = 0;
+  const tick = () => {
+    if (!targetWindow || targetWindow.isDestroyed()) {
+      done();
+      return;
+    }
+    targetWindow.setOpacity(steps[idx]);
+    idx += 1;
+    if (idx < steps.length) {
+      setTimeout(tick, stepMs);
+    } else {
+      done();
+    }
+  };
+  tick();
+}
+
+function startUiControlServer() {
+  if (uiControlServer) return;
+  uiControlServer = http.createServer((req, res) => {
+    const respondOk = () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    };
+
+    if (req.url === '/hide') {
+      if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+        respondOk();
+        return;
+      }
+      animateWindowOpacity(mainWindow, [0.65, 0.3, 0], 30, () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.hide();
+        }
+        // Allow compositor one frame cycle to clear the window before capture
+        setTimeout(respondOk, 60);
+      });
+      return;
+    }
+
+    if (req.url === '/show') {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setOpacity(0);
+        mainWindow.show();
+        mainWindow.focus();
+        animateWindowOpacity(mainWindow, [0.35, 0.7, 1], 25, respondOk);
+        return;
+      }
+      respondOk();
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end('{"error":"not found"}');
+  });
+
+  uiControlServer.listen(0, '127.0.0.1', () => {
+    const addr = uiControlServer.address();
+    uiControlPort = addr && typeof addr === 'object' ? addr.port : null;
+  });
+}
 
 function loadWindowState() {
   try {
@@ -219,7 +285,11 @@ if (!gotTheLock) {
       const pythonExec = fs.existsSync(venvPython) ? venvPython : 'python3';
       const backendScript = path.join(rootDir, 'backend', 'main.py');
 
-      const pyProcess = spawn(pythonExec, [backendScript, prompt], { cwd: rootDir });
+      const spawnEnv = { ...process.env };
+      if (uiControlPort) {
+        spawnEnv.GHOST_UI_URL = `http://127.0.0.1:${uiControlPort}`;
+      }
+      const pyProcess = spawn(pythonExec, [backendScript, prompt], { cwd: rootDir, env: spawnEnv });
 
       let stdout = '';
       let stderr = '';
@@ -313,13 +383,24 @@ if (!gotTheLock) {
       clearInterval(resizeInterval);
       resizeInterval = null;
     }
+    if (uiControlServer) {
+      try { uiControlServer.close(); } catch (e) {}
+      uiControlServer = null;
+    }
     saveWindowState();
     app.quit();
   });
 
-  app.whenReady().then(createWindow);
+  app.whenReady().then(() => {
+    startUiControlServer();
+    createWindow();
+  });
 
   app.on('window-all-closed', () => {
+    if (uiControlServer) {
+      try { uiControlServer.close(); } catch (e) {}
+      uiControlServer = null;
+    }
     app.quit();
   });
 }
