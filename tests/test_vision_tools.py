@@ -75,6 +75,53 @@ class TestVisionTools(unittest.TestCase):
         self.assertIn("inspect_image_file", prompt)
         self.assertIn("kratos", prompt)
 
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_capture_screen_hides_and_shows_ui_bridge(self, mock_run, mock_urlopen):
+        events = []
+
+        def fake_urlopen(url, timeout=1.5):
+            events.append(url)
+            ctx = MagicMock()
+            ctx.__enter__.return_value = MagicMock(read=MagicMock(return_value=b'{"ok":true}'))
+            return ctx
+
+        def fake_run(*args, **kwargs):
+            events.append("screenshot")
+            proc = MagicMock()
+            proc.returncode = 1
+            proc.stderr = "simulated failure"
+            return proc
+
+        mock_urlopen.side_effect = fake_urlopen
+        mock_run.side_effect = fake_run
+
+        with patch.dict(os.environ, {"GHOST_UI_URL": "http://127.0.0.1:45678"}):
+            img_bytes, err = vision_tools._capture_screen_bytes()
+
+        self.assertIsNone(img_bytes)
+        self.assertIsNotNone(err)
+        self.assertEqual(
+            events,
+            [
+                "http://127.0.0.1:45678/hide",
+                "screenshot",
+                "http://127.0.0.1:45678/show",
+            ],
+        )
+
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_capture_screen_skips_bridge_when_env_unset(self, mock_run, mock_urlopen):
+        mock_proc = MagicMock(returncode=1, stderr="fail")
+        mock_run.return_value = mock_proc
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GHOST_UI_URL", None)
+            vision_tools._capture_screen_bytes()
+
+        mock_urlopen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
