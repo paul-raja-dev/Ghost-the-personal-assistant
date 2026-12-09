@@ -44,17 +44,29 @@ def get_screen_resolution() -> Tuple[int, int]:
     return 1920, 1200
 
 
-def _signal_ui_window(action: str) -> None:
-    """Notify the Electron UI bridge to hide/show Ghost's popup window around screen capture."""
+def _signal_ui_window(action: str, payload: Optional[dict] = None) -> bool:
+    """Notify the Electron UI bridge (hide/show/gui/overlay) around screen capture & GUI tasks."""
     ui_url = os.environ.get("GHOST_UI_URL", "").strip().rstrip("/")
     if not ui_url:
-        return
+        return False
     try:
-        with urllib.request.urlopen(f"{ui_url}/{action}", timeout=1.5) as resp:
+        endpoint = f"{ui_url}/{action.lstrip('/')}"
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                endpoint,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+        else:
+            req = urllib.request.Request(endpoint)
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
             resp.read()
+        return True
     except Exception:
-        # Never block screen capture if UI bridge is unavailable (e.g. CLI mode)
-        pass
+        # Never block screen capture or tool execution if UI bridge is unavailable
+        return False
 
 
 def _capture_screen_bytes() -> Tuple[Optional[bytes], Optional[str]]:
@@ -249,6 +261,89 @@ def locate_on_screen(target_description: str) -> dict:
         "screen_height": height,
         "confidence": parsed.get("confidence", "medium"),
         "element": parsed.get("element", target_description.strip()),
+    }
+
+
+def locate_all_on_screen(targets_description: str) -> dict:
+    """Locate multiple UI elements on the live screen in a single screenshot pass.
+
+    Ideal for filling forms or identifying several buttons/inputs at once without
+    taking separate screenshots for each field.
+
+    Args:
+        targets_description: Comma-separated or natural description of the UI elements
+                             to locate (e.g. 'Name input, Email input, Submit button').
+
+    Returns:
+        Dict with a 'targets' list of {element, found, x, y, confidence} and screen bounds.
+    """
+    if not targets_description or not targets_description.strip():
+        return {"status": "error", "message": "targets_description cannot be empty."}
+
+    img_bytes, cap_err = _capture_screen_bytes()
+    if cap_err or not img_bytes:
+        return {"status": "error", "message": cap_err or "Screen capture failed."}
+
+    width, height = get_screen_resolution()
+    prompt = (
+        "You are a precision UI coordinate grounding system.\n"
+        f"Locate the centers of ALL these target UI elements on the screenshot: {targets_description.strip()}\n"
+        "Use a normalized 0 to 1000 coordinate system where (0, 0) is top-left and (1000, 1000) is bottom-right.\n"
+        "Return ONLY valid JSON with no markdown fences:\n"
+        '{"targets": [{"element": "Name input", "found": true, "x_norm": 420, "y_norm": 310, "confidence": "high"}]}\n'
+        "If an element is not visible, include it with found: false."
+    )
+
+    raw_resp, vis_err = _run_vision_prompt(prompt, img_bytes)
+    if vis_err or not raw_resp:
+        return {"status": "error", "message": vis_err or "Empty response from Vision."}
+
+    cleaned = raw_resp.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not m:
+            return {"status": "error", "message": f"Could not parse batch coordinates: {cleaned[:160]}"}
+        try:
+            parsed = json.loads(m.group(0))
+        except Exception as exc:
+            return {"status": "error", "message": f"Invalid batch coordinate JSON: {exc}"}
+
+    raw_targets = parsed.get("targets", [])
+    if not isinstance(raw_targets, list):
+        return {"status": "error", "message": "Vision output 'targets' must be a list."}
+
+    resolved = []
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("element", "target")).strip()
+        if not item.get("found"):
+            resolved.append({"element": label, "found": False})
+            continue
+        try:
+            xn = max(0, min(1000, int(round(float(item["x_norm"])))))
+            yn = max(0, min(1000, int(round(float(item["y_norm"])))))
+            resolved.append({
+                "element": label,
+                "found": True,
+                "x": max(0, min(width - 1, round(xn * width / 1000))),
+                "y": max(0, min(height - 1, round(yn * height / 1000))),
+                "confidence": item.get("confidence", "medium"),
+            })
+        except (KeyError, TypeError, ValueError):
+            resolved.append({"element": label, "found": False})
+
+    return {
+        "status": "ok",
+        "screen_width": width,
+        "screen_height": height,
+        "targets": resolved,
     }
 
 
