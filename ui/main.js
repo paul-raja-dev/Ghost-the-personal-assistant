@@ -11,6 +11,9 @@ app.commandLine.appendSwitch('ozone-platform', 'x11');
 
 let mainWindow = null;
 let overlayWindow = null;
+let orbWindow = null;
+let activePyProcess = null;
+let abortedByUser = false;
 let resizeInterval = null;
 let uiControlServer = null;
 let uiControlPort = null;
@@ -104,6 +107,57 @@ function ensureOverlayWindow(onReady) {
   });
 }
 
+function ensureOrbWindow(onReady) {
+  if (orbWindow && !orbWindow.isDestroyed()) {
+    onReady(orbWindow);
+    return;
+  }
+  const { workArea } = screen.getPrimaryDisplay();
+  const orbX = Math.round(workArea.x + (workArea.width - 44) / 2);
+  const orbY = workArea.y + 12;
+  orbWindow = new BrowserWindow({
+    x: orbX,
+    y: orbY,
+    width: 44,
+    height: 44,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    focusable: false,
+    skipTaskbar: true,
+    resizable: false,
+    movable: true,
+    hasShadow: false,
+    show: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false,
+    },
+  });
+  orbWindow.loadFile(path.join(__dirname, 'orb.html'));
+  orbWindow.webContents.once('did-finish-load', () => {
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      onReady(orbWindow);
+    }
+  });
+  orbWindow.on('closed', () => {
+    orbWindow = null;
+  });
+}
+
+function showOrbPill() {
+  ensureOrbWindow((win) => {
+    if (!win.isVisible()) win.showInactive();
+  });
+}
+
+function hideOrbPill() {
+  if (orbWindow && !orbWindow.isDestroyed() && orbWindow.isVisible()) {
+    orbWindow.hide();
+  }
+}
+
 function startUiControlServer() {
   if (uiControlServer) return;
   uiControlServer = http.createServer((req, res) => {
@@ -114,26 +168,33 @@ function startUiControlServer() {
 
     if (req.url === '/gui/begin') {
       guiSessionActive = true;
-      hideMainWindowSmooth(respondOk);
+      hideMainWindowSmooth(() => {
+        showOrbPill();
+        respondOk();
+      });
       return;
     }
 
     if (req.url === '/gui/end') {
       guiSessionActive = false;
+      hideOrbPill();
       showMainWindowSmooth(respondOk);
       return;
     }
 
     if (req.url === '/hide') {
+      hideOrbPill();
       hideMainWindowSmooth(respondOk);
       return;
     }
 
     if (req.url === '/show') {
       if (guiSessionActive) {
+        showOrbPill();
         respondOk();
         return;
       }
+      hideOrbPill();
       showMainWindowSmooth(respondOk);
       return;
     }
@@ -387,7 +448,9 @@ if (!gotTheLock) {
       if (uiControlPort) {
         spawnEnv.GHOST_UI_URL = `http://127.0.0.1:${uiControlPort}`;
       }
+      abortedByUser = false;
       const pyProcess = spawn(pythonExec, [backendScript, prompt], { cwd: rootDir, env: spawnEnv });
+      activePyProcess = pyProcess;
 
       let stdout = '';
       let stderr = '';
@@ -396,6 +459,19 @@ if (!gotTheLock) {
       pyProcess.stderr.on('data', (d) => { stderr += d.toString(); });
 
       pyProcess.on('close', () => {
+        if (activePyProcess === pyProcess) activePyProcess = null;
+        if (abortedByUser) {
+          abortedByUser = false;
+          resolve(JSON.stringify({
+            display: 'line',
+            title: 'Task Stopped',
+            body: '[info] Stopped background GUI task.',
+            items: [],
+            actions: [],
+            auto_close: false,
+          }));
+          return;
+        }
         const lines = stdout.split('\n').filter((l) => {
           const t = l.trim();
           return t && !t.startsWith('Direct use of automatic function calling');
@@ -405,6 +481,7 @@ if (!gotTheLock) {
       });
 
       pyProcess.on('error', (err) => {
+        if (activePyProcess === pyProcess) activePyProcess = null;
         resolve(`Error: ${err.message}`);
       });
     });
@@ -482,10 +559,28 @@ if (!gotTheLock) {
     }
   });
 
+  ipcMain.on('orb:restore', () => {
+    guiSessionActive = false;
+    hideOrbPill();
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.webContents.send('overlay:clear');
+      overlayWindow.hide();
+    }
+    if (activePyProcess) {
+      abortedByUser = true;
+      try { activePyProcess.kill('SIGTERM'); } catch (e) {}
+    }
+    showMainWindowSmooth(() => {});
+  });
+
   ipcMain.handle('ghost:close-window', () => {
     if (resizeInterval) {
       clearInterval(resizeInterval);
       resizeInterval = null;
+    }
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      try { orbWindow.close(); } catch (e) {}
+      orbWindow = null;
     }
     if (overlayWindow && !overlayWindow.isDestroyed()) {
       try { overlayWindow.close(); } catch (e) {}

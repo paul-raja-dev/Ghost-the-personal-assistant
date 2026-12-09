@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Ghost Active</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 44px;
+      height: 44px;
+      overflow: hidden;
+      background: transparent;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .orb {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      background: #1e1e1e;
+      border: 1.5px solid #7c5af3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.7);
+      transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+      animation: orbPulse 1.8s ease-in-out infinite;
+    }
+    .orb:hover {
+      transform: scale(1.08);
+      background: #252525;
+      border-color: #9b7bf7;
+    }
+    .orb svg {
+      width: 16px;
+      height: 16px;
+      color: #d4d4d4;
+    }
+    @keyframes orbPulse {
+      0%, 100% { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.7), 0 0 0 0 rgba(124, 90, 243, 0.35); }
+      50%      { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.7), 0 0 0 5px rgba(124, 90, 243, 0); }
+    }
+  </style>
+</head>
+<body>
+  <div class="orb" id="ghost-orb" title="Ghost is working — Click to stop &amp; open Ghost">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 4l7.07 17 2.51-7.39L21 11.07z"></path>
+    </svg>
+  </div>
+  <script>
+    const { ipcRenderer } = require('electron');
+    document.getElementById('ghost-orb').addEventListener('click', () => {
+      ipcRenderer.send('orb:restore');
+    });
+  </script>
+</body>
+</html>
